@@ -50,6 +50,7 @@ protected:
 	UInputAction* MouseLookAction;
 
 public:
+	static constexpr float MinimumCameraDistance = 150.f;
 
 	/** Constructor */
 	ASurvival101Character();	

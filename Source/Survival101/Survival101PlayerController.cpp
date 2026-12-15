@@ -13,6 +13,9 @@
 #include "InputAction.h"
 #include "Engine/GameViewportClient.h"
 #include "GameFramework/SpringArmComponent.h"
+#include "GameFramework/GameModeBase.h"
+#include "Kismet/GameplayStatics.h"
+#include "TimerManager.h"
 #include "UObject/ConstructorHelpers.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SSlider.h"
@@ -24,11 +27,47 @@ ASurvival101PlayerController::ASurvival101PlayerController()
 {
 	static ConstructorHelpers::FObjectFinder<UInputAction> Swap(TEXT("/Game/Input/Actions/IA_SwapShoulder.IA_SwapShoulder"));
 	SwapShoulderAction = Swap.Object;
+	auto DefineItem = [this](FName Id, EBagSlot Slot, const TCHAR* Description)
+	{
+		FBagItemInfo& Info = ItemDetails.FindOrAdd(Id);
+		Info.Slot = Slot;
+		Info.Description = FText::FromString(Description);
+	};
+	DefineItem(TEXT("Wood"), EBagSlot::Hand, TEXT("A piece of timber for building and crafting."));
+	DefineItem(TEXT("Stone"), EBagSlot::Hand, TEXT("Rough stone for crafting and construction."));
+	DefineItem(TEXT("Fiber"), EBagSlot::Hand, TEXT("Plant strands for making cordage."));
+	DefineItem(TEXT("Hat"), EBagSlot::Head, TEXT("A woven hat. Equip on your head."));
+	DefineItem(TEXT("Vest"), EBagSlot::Body, TEXT("A lightweight vest. Equip on your body."));
+	DefineItem(TEXT("Boots"), EBagSlot::Feet, TEXT("A pair of trail boots. Equip on your feet."));
 }
 
 void ASurvival101PlayerController::BeginPlay()
 {
 	Super::BeginPlay();
+	if (HasAuthority())
+	{
+		Hotbar.SetNum(5);
+		Equipment.SetNum(4);
+#if WITH_EDITOR
+		// One shared set per test world. Nearest-first pickup collects gear before the large wood stack.
+		if (UGameplayStatics::GetCurrentLevelName(this, true) == TEXT("Lvl_ThirdPerson"))
+		{
+			GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
+			{
+				static const FName SpawnedTag(TEXT("Survival101.TestPickupsSpawned"));
+				AGameModeBase* Mode = GetWorld()->GetAuthGameMode();
+				if (Mode && GetPawn() && !Mode->ActorHasTag(SpawnedTag))
+				{
+					Mode->Tags.Add(SpawnedTag);
+					PlaceItem(TEXT("Hat"), 1, nullptr, FVector2D(80, -45));
+					PlaceItem(TEXT("Vest"), 1, nullptr, FVector2D(105, 0));
+					PlaceItem(TEXT("Boots"), 1, nullptr, FVector2D(116, 45));
+					PlaceItem(TEXT("Wood"), 21, nullptr, FVector2D(165, 0));
+				}
+			}));
+		}
+#endif
+	}
 
 	// only spawn touch controls on local player controllers
 	if (IsLocalPlayerController() && ShouldUseTouchControls())
@@ -72,16 +111,32 @@ void ASurvival101PlayerController::SetupInputComponent()
 					CameraContext = NewObject<UInputMappingContext>(this);
 					CameraMenuAction = NewObject<UInputAction>(this);
 					CameraContext->MapKey(CameraMenuAction, EKeys::C);
+					InventoryAction = NewObject<UInputAction>(this);
+					CameraContext->MapKey(InventoryAction, EKeys::I);
+					PickupAction = NewObject<UInputAction>(this);
+					CameraContext->MapKey(PickupAction, EKeys::E);
+					for (const FKey& Key : {EKeys::One, EKeys::Two, EKeys::Three, EKeys::Four, EKeys::Five})
+					{
+						UInputAction* Action = NewObject<UInputAction>(this);
+						ShortcutActions.Add(Action);
+						CameraContext->MapKey(Action, Key);
+					}
 					if (SwapShoulderAction)
 					{
 						CameraContext->MapKey(SwapShoulderAction, EKeys::V);
 					}
 				}
 				Subsystem->AddMappingContext(CameraContext, 1);
+				for (int32 Index = 0; Index < ShortcutActions.Num(); ++Index)
+				{
+					Input->BindAction(ShortcutActions[Index].Get(), ETriggerEvent::Started, this, &ThisClass::UseShortcut, Index);
+				}
 				if (SwapShoulderAction)
 				{
 					Input->BindAction(SwapShoulderAction, ETriggerEvent::Started, this, &ThisClass::SwapShoulder);
 				}
+				Input->BindAction(InventoryAction, ETriggerEvent::Started, this, &ThisClass::ToggleInventory);
+				Input->BindAction(PickupAction, ETriggerEvent::Started, this, &ThisClass::TryPickup);
 				Input->BindAction(CameraMenuAction, ETriggerEvent::Started, this, &ThisClass::ToggleCameraMenu);
 			}
 
@@ -111,11 +166,16 @@ void ASurvival101PlayerController::SwapShoulder()
 void ASurvival101PlayerController::PlayerTick(float DeltaTime)
 {
 	Super::PlayerTick(DeltaTime);
+	if (IsLocalController())
+	{
+		UpdatePickupPrompt(DeltaTime);
+		UpdateHotbar();
+	}
 	ASurvival101Character* PlayerCharacter = Cast<ASurvival101Character>(GetPawn());
 	USpringArmComponent* Boom = PlayerCharacter ? PlayerCharacter->GetCameraBoom() : nullptr;
-	if (CameraMenu && (!Boom || MenuBoom.Get() != Boom))
+	if (MenuWidget && (!GetPawn() || MenuPawn.Get() != GetPawn()))
 	{
-		CloseCameraMenu();
+		CloseMenu();
 	}
 	if (Boom && IsLocalController())
 	{
@@ -125,9 +185,9 @@ void ASurvival101PlayerController::PlayerTick(float DeltaTime)
 
 void ASurvival101PlayerController::ToggleCameraMenu()
 {
-	if (CameraMenu)
+	if (ActivePanel == EPanel::Camera)
 	{
-		CloseCameraMenu();
+		CloseMenu();
 		return;
 	}
 
@@ -138,8 +198,9 @@ void ASurvival101PlayerController::ToggleCameraMenu()
 		return;
 	}
 
+	CloseMenu();
 	MenuBoom = PlayerCharacter->GetCameraBoom();
-	CameraMenu = SNew(SBox)
+	MenuWidget = SNew(SBox)
 		.Visibility(EVisibility::SelfHitTestInvisible)
 		.HAlign(HAlign_Right).VAlign(VAlign_Center).Padding(32.f)
 		[
@@ -161,9 +222,9 @@ void ASurvival101PlayerController::ToggleCameraMenu()
 				[
 					SNew(SBox).WidthOverride(300)
 					[
-						SNew(SSlider).MinValue(150.f).MaxValue(650.f).IsFocusable(false)
+						SNew(SSlider).MinValue(ASurvival101Character::MinimumCameraDistance).MaxValue(650.f).IsFocusable(false)
 						.SliderBarColor(FLinearColor(0.2f, 0.75f, 0.65f))
-						.Value_Lambda([Boom = MenuBoom]() { return Boom.IsValid() ? Boom->TargetArmLength : 400.f; })
+						.Value_Lambda([Boom = MenuBoom]() { return Boom.IsValid() ? Boom->TargetArmLength : ASurvival101Character::MinimumCameraDistance; })
 						.OnValueChanged_Lambda([Boom = MenuBoom](float Distance)
 						{
 							if (Boom.IsValid())
@@ -183,14 +244,22 @@ void ASurvival101PlayerController::ToggleCameraMenu()
 					.Text(NSLOCTEXT("Camera", "Done", "Done   [C]"))
 					.OnClicked(FOnClicked::CreateWeakLambda(this, [this]()
 					{
-						CloseCameraMenu();
+						CloseMenu();
 						return FReply::Handled();
 					}))
 				]
 			]
 		];
 
-	Viewport->AddViewportWidgetForPlayer(GetLocalPlayer(), CameraMenu.ToSharedRef(), 20);
+	ShowMenu(EPanel::Camera);
+}
+
+void ASurvival101PlayerController::ShowMenu(EPanel Panel)
+{
+	ActivePanel = Panel;
+	ClearPickupPrompt();
+	MenuPawn = GetPawn();
+	GetWorld()->GetGameViewport()->AddViewportWidgetForPlayer(GetLocalPlayer(), MenuWidget.ToSharedRef(), 20);
 	bPreviousCursor = bShowMouseCursor;
 	bShowMouseCursor = true;
 	SetIgnoreLookInput(true);
@@ -198,17 +267,19 @@ void ASurvival101PlayerController::ToggleCameraMenu()
 	SetInputMode(FInputModeGameAndUI().SetHideCursorDuringCapture(false));
 }
 
-void ASurvival101PlayerController::CloseCameraMenu()
+void ASurvival101PlayerController::CloseMenu()
 {
-	if (!CameraMenu)
+	if (!MenuWidget)
 	{
 		return;
 	}
 	if (UGameViewportClient* Viewport = GetWorld()->GetGameViewport())
 	{
-		Viewport->RemoveViewportWidgetForPlayer(GetLocalPlayer(), CameraMenu.ToSharedRef());
+		Viewport->RemoveViewportWidgetForPlayer(GetLocalPlayer(), MenuWidget.ToSharedRef());
 	}
-	CameraMenu.Reset();
+	MenuWidget.Reset();
+	MenuPawn.Reset();
+	ActivePanel = EPanel::Closed;
 	MenuBoom.Reset();
 	SetIgnoreLookInput(false);
 	SetIgnoreMoveInput(false);
@@ -218,7 +289,13 @@ void ASurvival101PlayerController::CloseCameraMenu()
 
 void ASurvival101PlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	CloseCameraMenu();
+	if (HotbarWidget && GetWorld()->GetGameViewport())
+	{
+		GetWorld()->GetGameViewport()->RemoveViewportWidgetForPlayer(GetLocalPlayer(), HotbarWidget.ToSharedRef());
+		HotbarWidget.Reset();
+	}
+	ClearPickupPrompt();
+	CloseMenu();
 	if (CameraContext)
 	{
 		if (auto* Subsystem = ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(GetLocalPlayer()))
