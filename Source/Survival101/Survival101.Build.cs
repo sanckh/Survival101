@@ -21,7 +21,7 @@ public class Survival101 : ModuleRules
 			"Slate"
 		});
 
-		PrivateDependencyModuleNames.AddRange(new string[] { });
+		PrivateDependencyModuleNames.Add("SlateCore");
 
 		PublicIncludePaths.AddRange(new string[] {
 			"Survival101",

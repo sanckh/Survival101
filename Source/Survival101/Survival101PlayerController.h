@@ -17,6 +17,29 @@ UCLASS(abstract)
 class ASurvival101PlayerController : public APlayerController
 {
 	GENERATED_BODY()
+
+public:
+	ASurvival101PlayerController();
+	virtual void PlayerTick(float DeltaTime) override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
+private:
+	UPROPERTY()
+	TObjectPtr<class UInputAction> SwapShoulderAction;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UInputMappingContext> CameraContext;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UInputAction> CameraMenuAction;
+
+	TSharedPtr<class SWidget> CameraMenu;
+	TWeakObjectPtr<class USpringArmComponent> MenuBoom;
+	bool bPreviousCursor = false;
+	float ShoulderOffset = 60.f;
+	void SwapShoulder();
+	void ToggleCameraMenu();
+	void CloseCameraMenu();
 	
 protected:
 
