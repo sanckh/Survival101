@@ -119,7 +119,7 @@ void ASurvival101PlayerController::PlayerTick(float DeltaTime)
 	}
 	if (Boom && IsLocalController())
 	{
-		Boom->SocketOffset.Y = FMath::FInterpTo(Boom->SocketOffset.Y, double(ShoulderOffset), DeltaTime, 12.f);
+		Boom->SocketOffset.Y = FMath::FInterpTo(Boom->SocketOffset.Y, double(ShoulderOffset), DeltaTime, 8.f);
 	}
 }
 
